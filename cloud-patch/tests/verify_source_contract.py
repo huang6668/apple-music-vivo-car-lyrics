@@ -181,8 +181,8 @@ for forbidden in (
 
 assert "publishLineExtras" not in text, "r51 removed the per-line session-Extras heartbeat"
 assert "dispatchSessionExtras" not in line_publish, (
-    "Line updates must not touch session Extras; only the track change, the whole-LRC event and "
-    "the 25s keepalive write them"
+    "Line updates must not touch session Extras; only the track change, the whole-LRC event, its "
+    "heartbeat and the metadata re-broadcast write them"
 )
 assert "publishMetadata" not in line_publish
 assert "metadataLine" not in text
@@ -248,7 +248,8 @@ assert "index + 1 < texts.length" not in publish_lines, (
 # (Media3 merges stored extras into every setExtras: l0.j / C2786g2.m4607e), 车联 drops that on
 # exact-string dedup, and some component versions read an empty Bundle as "no lyrics" - the
 # 7tattoo/vivo-car-atomic-lyrics skill reports exactly that symptom. Session Extras are now
-# written only for the track-change clear, the whole-LRC event and its 25s keepalive.
+# written only for the track-change clear, the whole-LRC event, its heartbeat, and the r60
+# metadata re-broadcast.
 assert "setExtras MERGES here" not in text
 assert "setExtras replaces wholesale" not in text
 assert "ATOMIC_KEEPALIVE_MS" in text
@@ -261,6 +262,25 @@ for required in ("publishAtomicClear(", "publishAtomicExtras("):
 for forbidden in ("COVER_SETTLE_MS", "DeferredPublish", "trackChangeUptime"):
     assert forbidden not in text, f"The cover-settle deferral was removed in r47: {forbidden}"
 
-assert 'BUILD_MARKER = "vivo-car-cn-track-r59-1614-2026-11-15"' in text
+# r60: 车联 consumes the whole LRC once and drops an identical string (jg/e.h0), but it resets
+# that marker on every MediaMetadata update, so the helper re-broadcasts there. Controller
+# connects - the head unit re-attaching included - replay the stored state as well; the old
+# Atomic-only gate is what made a mid-track car connection depend on the heartbeat.
+assert "private static void replayWholeLyrics(Object manager, long generation)" in text
+assert "replayWholeLyrics(playbackManager, generation);" in method_body(
+    "public static void onMetadataUpdated("
+), "Metadata updates must re-broadcast the whole LRC"
+assert "ATOMIC_CONTROLLER_PACKAGE.equals(packageName);" in method_body(
+    "public static void onAtomicControllerConnected("
+), "Every controller connect must replay, not just Atomic Player's"
+assert "ATOMIC_KEEPALIVE_MS = 8000L" in text, "The heartbeat stays short enough to recover a car"
+# 车联 re-parses only a changed string (jg/e.h0), so alternating the heartbeat between two
+# visually identical payloads is what lets a stuck head unit recover without a reconnect.
+assert "HEARTBEAT_SEQUENCE" in text and "heartbeatPayload(whole)" in text, (
+    "The heartbeat must alternate payloads so exact-string dedupe cannot swallow it"
+)
+assert 'LRC_HEARTBEAT_MARK = "\\u200b"' in text, "The variant marker is a zero-width space"
+
+assert 'BUILD_MARKER = "vivo-car-cn-track-r60-1614-2026-12-01"' in text
 
 print("VivoCarLyrics source contract passed")

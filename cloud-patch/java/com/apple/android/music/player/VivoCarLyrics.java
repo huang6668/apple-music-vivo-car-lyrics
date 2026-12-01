@@ -36,8 +36,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class VivoCarLyrics {
-    private static final String BUILD_MARKER = "vivo-car-cn-track-r59-1614-2026-11-15";
+    private static final String BUILD_MARKER = "vivo-car-cn-track-r60-1614-2026-12-01";
     private static final String TITLE_LOG_TAG = "VivoCarTitle";
+    /** Lyric delivery logging: one info line per whole-LRC publish, replay or load failure. */
+    private static final String LYRIC_LOG_TAG = "VivoCarLyric";
+    private static final boolean LYRIC_DEBUG = true;
     /** Per-track title/artist logging (IDs and names); release builds keep only errors. */
     private static final boolean TITLE_DEBUG = false;
     private static final String TITLE_PROFILE = "cn_v1";
@@ -64,7 +67,15 @@ public final class VivoCarLyrics {
     private static final long[] METADATA_REAPPLY_DELAYS_MS = {150L, 600L, 1500L, 3000L};
     private static final long[] ATOMIC_REPLAY_DELAYS_MS = {1000L, 2000L, 4000L, 8000L, 15000L};
     private static final long[] ATOMIC_CONNECT_REPLAY_DELAYS_MS = {150L, 1000L, 2000L};
-    private static final long ATOMIC_KEEPALIVE_MS = 25000L;
+    /**
+     * Whole-LRC heartbeat. 车联 only re-parses a payload whose string differs from the last one it
+     * saw (jg/e.h0), and it resets that marker on every MediaMetadata update, so a shorter
+     * heartbeat is what lets a head unit that attached mid-track - or whose lyric view was reset -
+     * catch up instead of waiting half a minute. Kept a single binder write.
+     */
+    private static final long ATOMIC_KEEPALIVE_MS = 8000L;
+    /** Zero-width space: makes two otherwise identical heartbeat payloads distinct strings. */
+    private static final String LRC_HEARTBEAT_MARK = "\u200b";
     private static final long ATOMIC_ACTION_CLEAR_MS = 750L;
     private static final long ATOMIC_LYRIC_SUPPORT_EVENT = 8L;
     /**
@@ -115,6 +126,7 @@ public final class VivoCarLyrics {
     private static final AtomicLong GENERATION = new AtomicLong();
     private static final AtomicLong ATOMIC_EVENT_SEQUENCE = new AtomicLong();
     private static final AtomicLong ATOMIC_STATE_SEQUENCE = new AtomicLong();
+    private static final AtomicLong HEARTBEAT_SEQUENCE = new AtomicLong();
     private static final Object STATE_LOCK = new Object();
     private static final Pattern LRC_TIME = Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]");
     /**
@@ -341,11 +353,39 @@ public final class VivoCarLyrics {
             if (!metadataHasAtomicSupport(playbackManager, generation)) {
                 scheduleMetadataReapply(playbackManager, generation);
             }
+            replayWholeLyrics(playbackManager, generation);
             if (shouldReloadLyrics()) {
                 scheduleLoad(playbackManager, generation, currentExpectedQueueId, LOAD_RETRY_MS);
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * Re-broadcasts the whole LRC on every MediaMetadata update.
+     *
+     * <p>车联 drops an lrc_change whose LRC string equals the last one it accepted (jg/e.h0), but
+     * it resets that marker on every metadata update: its setMusicInfo path calls
+     * {@code h0(player, metadata.LYRICS_WHOLE)} and the helper never writes that key, so the
+     * marker becomes null. Re-broadcasting here is therefore never swallowed, and it is the only
+     * path that revives a head unit whose lyric view was reset or that attached after the first
+     * publish - replaying the identical string on the heartbeat alone would be dropped.
+     */
+    private static void replayWholeLyrics(Object manager, long generation) {
+        String whole;
+        int status;
+        synchronized (STATE_LOCK) {
+            if (!isCurrent(manager, generation)) {
+                return;
+            }
+            whole = atomicWhole;
+            status = atomicStatus;
+        }
+        if (status != STATUS_SUCCESS || whole == null || whole.isEmpty()) {
+            return;
+        }
+        publishAtomicExtras(manager, "", resolveAtomicMediaId(manager, generation),
+                whole, generation);
     }
 
     public static void onPlaybackError(Object playbackManager) {
@@ -1327,13 +1367,22 @@ public final class VivoCarLyrics {
         onSeek(playbackManager, controllerPosition(playbackManager));
     }
 
-    /** Replays the current state after Atomic Player registers its MediaController callback. */
+    /**
+     * Replays the whole-LRC state whenever any MediaController registers (Atomic Player at the
+     * widget, 车联 when the phone reconnects to the head unit).
+     *
+     * <p>r60: this used to answer Atomic Player only. The head unit's 车联 client attaches a
+     * controller on every car connection, and the same controller can arrive mid-track, after the
+     * per-track publish burst is over - by then the helper has nothing left to send and 车联 waits
+     * for the heartbeat. Replaying here makes a re-attach deterministic instead of a coin flip.
+     */
     public static void onAtomicControllerConnected(String packageName) {
         try {
-            if (!ATOMIC_CONTROLLER_PACKAGE.equals(packageName)) {
-                return;
+            boolean atomic = ATOMIC_CONTROLLER_PACKAGE.equals(packageName);
+            if (LYRIC_DEBUG) {
+                Log.i(LYRIC_LOG_TAG, "controller connected pkg=" + packageName + " " + BUILD_MARKER);
             }
-            if (DIAGNOSTIC_MODE) {
+            if (DIAGNOSTIC_MODE && atomic) {
                 long since = trackStartUptime > 0L
                         ? android.os.SystemClock.uptimeMillis() - trackStartUptime : -1L;
                 atomicConnectDiag = "conn=y@" + since;
@@ -1555,7 +1604,10 @@ public final class VivoCarLyrics {
                 }
 
                 loadWithAppleViewModel(manager, generation, playbackItem);
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                if (LYRIC_DEBUG && attempt == 0) {
+                    Log.w(LYRIC_LOG_TAG, "lyrics load failed: " + error.getClass().getName(), error);
+                }
                 retryOrFinish(STATUS_FAILED);
             }
         }
@@ -1665,6 +1717,10 @@ public final class VivoCarLyrics {
                     return null;
                 }
                 if (error != null) {
+                    if (LYRIC_DEBUG) {
+                        Log.w(LYRIC_LOG_TAG, "lyrics result error: " + error.getClass().getName(),
+                                error);
+                    }
                     finishLoad(manager, generation);
                     requestPublish(manager, "", "-1", STATUS_FAILED, generation);
                     retryLoadAfterFailure(manager, generation);
@@ -1700,6 +1756,9 @@ public final class VivoCarLyrics {
                 return;
             }
             removeObserver();
+            if (LYRIC_DEBUG) {
+                Log.w(LYRIC_LOG_TAG, "lyrics result timeout " + BUILD_MARKER);
+            }
             if (isCurrent(manager, generation)) {
                 finishLoad(manager, generation);
                 requestPublish(manager, "", "-1", STATUS_FAILED, generation);
@@ -1879,6 +1938,31 @@ public final class VivoCarLyrics {
         }
     }
 
+    /**
+     * Alternates the heartbeat payload between {@code whole} and the same LRC with one zero-width
+     * space after the first timestamp.
+     *
+     * <p>车联 re-parses a whole LRC only when its string differs from the last one it accepted
+     * (jg/e.h0), so a head unit whose lyric view is stuck would swallow an identical heartbeat
+     * forever - which is what makes a failed car need a reconnect instead of recovering on its
+     * own. The two variants are visually identical and parse to the same rows, so alternating
+     * them every heartbeat always gets through the dedupe without changing what is displayed.
+     */
+    private static String heartbeatPayload(String whole) {
+        if (whole == null || whole.isEmpty()) {
+            return whole;
+        }
+        if ((HEARTBEAT_SEQUENCE.incrementAndGet() & 1L) == 0L) {
+            return whole;
+        }
+        int bracket = whole.indexOf(']');
+        if (bracket < 0 || bracket + 1 >= whole.length()) {
+            return whole;
+        }
+        return whole.substring(0, bracket + 1) + LRC_HEARTBEAT_MARK
+                + whole.substring(bracket + 1);
+    }
+
     private static void scheduleAtomicReplays(Object manager, long generation, String whole,
                                               int status, long stateSequence) {
         for (long delay : ATOMIC_REPLAY_DELAYS_MS) {
@@ -1919,7 +2003,8 @@ public final class VivoCarLyrics {
                 }
                 line = lastLine;
             }
-            String lyric = status == STATUS_SUCCESS ? whole : "";
+            String lyric = status == STATUS_SUCCESS
+                    ? (repeat ? heartbeatPayload(whole) : whole) : "";
             publishAtomicExtras(manager, line == null ? "" : line,
                     resolveAtomicMediaId(manager, generation), lyric, generation);
             if (repeat) {
@@ -2556,7 +2641,7 @@ public final class VivoCarLyrics {
             String safeWhole = whole == null ? "" : whole;
 
             // r51: session Extras are written only for the track-change clear (action + empty
-            // lyric), the whole-LRC event and its 25s keepalive. Per-line updates used to push an
+            // lyric), the whole-LRC event and its heartbeat. Per-line updates used to push an
             // empty Bundle here as a "heartbeat". Media3 merges stored extras into every
             // setExtras (l0.j copies the stored extras first, m4607e stores the merged copy
             // back), so that tick could only re-broadcast the previous lrc_change - which 车联
@@ -2572,8 +2657,17 @@ public final class VivoCarLyrics {
             if (!isCurrent(manager, generation)) {
                 return;
             }
+            if (LYRIC_DEBUG) {
+                // Empty mediaId is dropped outright by 车联 (eg/l.onExtrasChanged) - the single
+                // most common reason a track shows no lyrics at all, so make it visible.
+                Log.i(LYRIC_LOG_TAG, "lrc_change mediaId=" + (mediaId == null ? "" : mediaId)
+                        + " len=" + safeWhole.length() + " gen=" + generation);
+            }
             invokeRequired(sessionManager, "j", extras);
-        } catch (Throwable ignored) {
+        } catch (Throwable error) {
+            if (LYRIC_DEBUG) {
+                Log.w(LYRIC_LOG_TAG, "lrc_change failed", error);
+            }
         }
     }
 

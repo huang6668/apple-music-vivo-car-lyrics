@@ -80,7 +80,7 @@ HELPER_MARKERS=(
   'com/apple/android/music/player/ChineseConverter' \
   'correctCatalogRequest' \
   'onAtomicListPlay' \
-  'vivo-car-cn-track-r59-1614-2026-11-15' \
+  'vivo-car-cn-track-r60-1614-2026-12-01' \
   'correctPlayerTitle' \
   'correctPlayerArtist' \
   'resolveItemTitle' \

@@ -19,6 +19,10 @@
 > r59（Build #186，Release `v1.0.0-build-186`）补上 r58 漏改的 1614 Kotlin 协程混淆名位移
 > （`EmptyCoroutineContext`：`fi.f→fi.g`，`Result$Failure`：`bi.q$a→bi.p$a`），
 > 并将这三处 `classes4.dex` 协程契约纳入 `verify_reflection_names.py` 预检；**已于 2026-11-15 实机确认歌名/歌手修正恢复正常**。
+> r60（helper 标记 `vivo-car-cn-track-r60-1614-2026-12-01`）修的是车机歌词“整首没有、切歌也不恢复、
+> 重连车机才偶尔好”的投递问题：车联每次 MediaMetadata 刷新都会把整首 LRC 的去重标记置空
+> （`jg/e.e0` → `h0(player, null)`），所以 `onMetadataUpdated` 里重投整首**必定被接受**；任意
+> controller 连接（车机重连）也会重放当前整首 LRC；心跳从 25s 缩到 8s，并新增 `VivoCarLyric` 日志。
 > r55 曾误把 bit 64 当「列表入口」再加进 support_event——反编译 6.2.5.6 后确认 64 实为「收藏」
 > （`MusicControlPanelView.isFavoriteEnable()` / `f5.w0.t`），r56 保留该位但改名为收藏位；
 > 真正的「播放列表」走 MediaBrowser 的 browse 通道，r56 新增擦边实现；
@@ -499,8 +503,8 @@ adb logcat -s VivoCarTitle
   先把已存的 `f9117D` `putAll` 进去、再叠加入参，`C2786g2.m4607e` 把合并后的包存回——所以空包只能把上一次的
   `lrc_change` 原样再广播一次，而车联 `eg/l.java` 丢弃空 lyric 事件、`jg/e.h0` 又按字符串去重，等于空转；
   同时开源 skill `7tattoo/vivo-car-atomic-lyrics` 记录到部分组件版本会把“空 Bundle 的 setExtras”读成
-  “本曲无歌词”。空转没有收益、只有风险，因此移除。**现在只有换曲清场、整首 LRC 事件与 25s 心跳会写
-  session Extras**；车机、仪表和原子都从整首 LRC 自己切行，不需要逐句事件。
+  “本曲无歌词”。空转没有收益、只有风险，因此移除。**现在只有换曲清场、整首 LRC 事件、心跳（r60 起 8s）
+  与元数据刷新时的整首重投会写 session Extras**；车机、仪表和原子都从整首 LRC 自己切行，不需要逐句事件。
 - 车机滚动歌词只有一条通路：车联把 `lrc_change` 的整首 LRC **原样**经 AIDL `ILauncherManager.i5`
   （transact 39，Bundle key `key_lyrics_whole`，只带包名不带 mediaId）交给桌面/车机端，由车机端自己解析。
   逐句通道（`x3`，transact 40）送的是已剥掉时间戳的纯文本。所以屏幕上出现的时间戳一定是车机端解析我们
@@ -589,8 +593,13 @@ vivomusicmix.extra.key.lyric          = 完整带时间戳 LRC
 - 切歌时先发一次空歌词事件（`lrc_change` + 新曲 ID + 空 lyric），清掉原子内存里的上一首。
   公开 ID 还没出现时用新队列项的 store ID 兜底；连兜底也没有就发空 ID。
 - 原子要求 `meidia_id` 等于当前歌曲（`t4/d0.java E0()/z1()`），否则隐藏歌词；车联只要求非空。
-- 25s 心跳（`ATOMIC_KEEPALIVE_MS`）：只用于“组件在播放开始后才连上”的场景，发的是**整首 LRC**（不是空包），
-  车联侧会被 `jg/e.h0` 去重（见 §8.1），不要指望它给车机补发。r51 之后它是唯一的高频写入。
+- 心跳（`ATOMIC_KEEPALIVE_MS`，r60 起 8s）：发的是**整首 LRC**（不是空包）。同样的字符串到车联会被
+  `jg/e.h0` 去重（见 §8.1），所以 r60 让心跳在两个**视觉完全相同**的载荷之间交替（第一行时间戳后
+  插一个零宽空格 `U+200B`），保证每一次心跳都是“新字符串”、都能穿过去重，从而把卡死的车机在 8s 内
+  重新解析一遍，而不是只等下一次换曲。
+- 整首重投（r60）：`onMetadataUpdated` 与**任意** controller 连接时都重投当前整首 LRC。车联在每次
+  MediaMetadata 刷新时都会执行 `h0(player, metadata.LYRICS_WHOLE)`，而我们从不写该 key，于是它的
+  去重标记被置成 null——这就是唯一可靠的补发窗口；controller 连接重投则覆盖“车机在首投之后才连上”。
 
 **(d) 播放列表：MediaBrowser browse 通道（r56）**
 
@@ -677,7 +686,8 @@ kgka_Music_hl 五个项目的实车适配经验写成方法论。2026-10-26 对�
 **已采纳它的规则（r51）**：它把“推空 Bundle 的 `setExtras()`”列为“绝不能做”（说会清空车机已收到的 extras、
 已显示歌词消失）。本文 §8.1 在 1609/1611 上量到的是合并语义（`C13660l0.j` + `C2786g2.m4607e`），空包只能把
 上一次的 `lrc_change` 原样再广播一次；但结论一致地指向“别发空包”——空转无收益，而它在某些组件版本上会被
-读成“本曲无歌词”。**r51 已删除逐句空包**，现在只有换曲清场、整首 LRC 事件与 25s 心跳会写 session Extras。
+读成“本曲无歌词”。**r51 已删除逐句空包**，现在只有换曲清场、整首 LRC 事件、心跳与元数据刷新时的整首重投
+会写 session Extras。
 实机复核点仍保留：切歌瞬间已显示的歌词不应被清掉。
 
 **路线不同、不必对齐的两条**：
@@ -718,7 +728,7 @@ r52 撤回位图剥离后，内联位图与 `ALBUM_ART_URI` 并存，但**卡片
 | 想从 Apple Music 侧修车机“封面是上一首” | **r50 试过、r52 撤回：与仪表互斥**。剥离内联位图（`J4/t.n` 置空）确实让 `jg/e.X` 返回 false、跳过 `MusicCoverStore`，车机卡片稳定；但 `HudManager` 只吃 `CarMusicInfo.getCoverBitmap()`，没有内联位图后仪表整首丢图（`equals` 不比位图 + 无二次通知），见 §8.1。两者不可兼得；要兼得只能改车联。延迟发布、重发 MediaItem 依旧是死路 |
 | 用空 Bundle “清除” session extras | Media3 每次 `setExtras` 都会合并已存 extras（`C13660l0.j` + `C2786g2.m4607e`），空包等于重播上一次的 `lrc_change`；车联又丢弃空 lyric 事件。清不掉，别再往这个方向想 |
 | 用空 Bundle 的 `setExtras` 逐句“刷新”车机 | 空转：合并语义下车联只会重收同一份 `lrc_change`、再被 `jg/e.h0` 去重；部分组件版本还会把它读成“本曲无歌词”。**r51 已删除**，别再把它加回来 |
-| 用重复发布整首 LRC 去“补发”给重连的车机 | 车联 `jg/e.h0` 按字符串完全相等去重，同一份 LRC 重播会被吞掉；它唯一的重取路径读 `ucar.media.metadata.LYRICS_WHOLE`，我们从不发布。所以对**车机**在协议内无法可靠补发。注意区分：**原子**侧仍需要 25s 心跳（`ATOMIC_KEEPALIVE_MS`），那是给组件重连用的，不是给车机补发的手段 |
+| 用重复发布整首 LRC 去“补发”给重连的车机 | 只在**字符串变化**时有效：车联 `jg/e.h0` 按完全相等去重，同一份 LRC 的定时重播会被吞掉（r60 的心跳因此在两个只差一个零宽空格的载荷之间交替）。但**车联每次 MediaMetadata 刷新都会把去重标记置空**（`jg/e.e0` → `h0(player, null)`，因为我们从不写 `ucar.media.metadata.LYRICS_WHOLE`），所以 r60 改为在 `onMetadataUpdated` 重投整首、并在任意 controller 连接时重投——这两条才是车机侧的补发通道；单纯把同一份 LRC 按固定周期重发仍然无效 |
 | 外挂桥接 App（`kuwo-bridge/`，伪装 `cn.kuwo.player`） | 能解决车联识别和控制转发，但拿不到宿主私有的完整同步歌词。改 Apple Music APK 仍是最完整的方案 |
 | AM++ / NPatch / LSPosed | 2026-10-13 废弃，歌名歌手修正已完全内置于 helper DEX |
 
