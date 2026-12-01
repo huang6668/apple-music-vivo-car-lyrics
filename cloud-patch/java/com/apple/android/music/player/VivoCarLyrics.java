@@ -1718,8 +1718,9 @@ public final class VivoCarLyrics {
                 }
                 if (error != null) {
                     if (LYRIC_DEBUG) {
-                        Log.w(LYRIC_LOG_TAG, "lyrics result error: " + error.getClass().getName(),
-                                error);
+                        // component2() is an Object here, not a Throwable.
+                        Log.w(LYRIC_LOG_TAG, "lyrics result error: " + error.getClass().getName()
+                                + ": " + error);
                     }
                     finishLoad(manager, generation);
                     requestPublish(manager, "", "-1", STATUS_FAILED, generation);
